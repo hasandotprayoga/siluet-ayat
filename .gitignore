@@ -1,0 +1,10 @@
+node_modules/
+.DS_Store
+**/stills/
+**/frames/
+*.mp4
+*.mov
+*.m4a
+*.mp3
+*.wav
+!skills/siluet-ayat/template/audio/.gitkeep

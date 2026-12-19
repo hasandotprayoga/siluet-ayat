@@ -1,0 +1,567 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+@font-face{font-family:"Amiri Quran";src:url(../../fonts/AmiriQuran.ttf)}
+@font-face{font-family:Amiri;src:url(../../fonts/Amiri-Regular.ttf)}
+@font-face{font-family:Amiri;font-style:italic;src:url(../../fonts/Amiri-Italic.ttf)}
+@font-face{font-family:Amiri;font-weight:700;src:url(../../fonts/Amiri-Bold.ttf)}
+html,body{margin:0;background:#000}canvas{display:block;width:540px;height:960px}
+</style></head><body><canvas id="c"></canvas><script>
+// "Pelita" — cinematic silhouette version. Doa saat pikiran penuh & hati gelisah.
+let WATERMARK = '';  // diisi dari config.json (field "watermark")
+const W = 1080, H = 1920, DUR = 33.4;
+const cv = document.getElementById('c'); cv.width = W; cv.height = H;
+const OUT = cv.getContext('2d');
+const mk = () => { const c = document.createElement('canvas'); c.width = W; c.height = H; return c; };
+const BA = mk(), BB = mk();
+let C = OUT;
+
+// ---------------------------------------------------------------- utils
+const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v)), lerp = (a, b, k) => a + (b - a) * k;
+const seg = (t, a, b) => clamp((t - a) / (b - a)), ss = k => k * k * (3 - 2 * k), eio = k => k < .5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2, eo = k => 1 - Math.pow(1 - k, 3);
+const hash = n => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+const noise = x => { const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return lerp(hash(i), hash(i + 1), u); };
+const fbm = x => noise(x) * .6 + noise(x * 2.1 + 7) * .28 + noise(x * 4.3 + 3) * .12;
+const hx = h => { h = h.replace('#', ''); return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]; };
+const col = c => typeof c === 'string' ? hx(c) : c;
+const mix = (a, b, k) => { const A = col(a), B = col(b); return A.map((v, i) => lerp(v, B[i], k)); };
+const rgb = (c, a = 1) => { c = col(c); return `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`; };
+const key = (t, ks) => { if (t <= ks[0][0]) return ks[0][1]; for (let i = 0; i < ks.length - 1; i++) { const [t0, v0] = ks[i], [t1, v1] = ks[i + 1]; if (t < t1) { const k = eio((t - t0) / (t1 - t0)); return Array.isArray(v0) ? v0.map((v, j) => lerp(v, v1[j], k)) : lerp(v0, v1, k); } } return ks[ks.length - 1][1]; };
+
+// ---------------------------------------------------------------- camera + layers (parallax)
+let CAM = { x: 0, y: 0, z: 1 }, WIND = .3, SHAKE = [0, 0];
+function layer(p, fn) {
+  C.save(); const z = 1 + (CAM.z - 1) * p;
+  C.translate(W / 2 + SHAKE[0] * p, H / 2 + SHAKE[1] * p); C.scale(z, z); C.translate(-W / 2 - CAM.x * p, -H / 2 - CAM.y * p);
+  fn(); C.restore();
+}
+// centre a point living on layer p
+const aim = (x, y, p, z) => ({ x: (x - W / 2) / p, y: (y - H / 2) / p, z });
+
+// ---------------------------------------------------------------- painting primitives
+function sky(stops) { const g = C.createLinearGradient(0, 0, 0, H); stops.forEach(([o, c]) => g.addColorStop(o, rgb(c))); C.fillStyle = g; C.fillRect(0, 0, W, H); }
+function glow(x, y, r, c, a = 1, mid = .3) { if (a <= 0.003) return; C.save(); C.globalCompositeOperation = 'lighter'; const g = C.createRadialGradient(x, y, 0, x, y, r); g.addColorStop(0, rgb(c, a)); g.addColorStop(mid, rgb(c, a * .3)); g.addColorStop(1, rgb(c, 0)); C.fillStyle = g; C.fillRect(x - r, y - r, 2 * r, 2 * r); C.restore(); }
+function disc(x, y, r, c, a = 1) { C.fillStyle = rgb(c, a); C.beginPath(); C.arc(x, y, r, 0, 7); C.fill(); }
+const ridgeY = (x, y, amp, f, seed) => y - fbm(x * f + seed) * amp;
+function ridge(y, amp, f, seed, c, x0 = -700, x1 = W + 700) { C.beginPath(); C.moveTo(x0, H + 900); for (let x = x0; x <= x1; x += 8) C.lineTo(x, ridgeY(x, y, amp, f, seed)); C.lineTo(x1, H + 900); C.closePath(); C.fillStyle = rgb(c); C.fill(); }
+function rimRidge(y, amp, f, seed, c, a) { C.save(); C.globalCompositeOperation = 'lighter'; C.strokeStyle = rgb(c, a); C.lineWidth = 3; C.beginPath(); for (let x = -700; x <= W + 700; x += 8) { const yy = ridgeY(x, y, amp, f, seed); x === -700 ? C.moveTo(x, yy) : C.lineTo(x, yy); } C.stroke(); C.restore(); }
+function fog(y, h, c, a) { const g = C.createLinearGradient(0, y - h, 0, y + h); g.addColorStop(0, rgb(c, 0)); g.addColorStop(.5, rgb(c, a)); g.addColorStop(1, rgb(c, 0)); C.fillStyle = g; C.fillRect(-800, y - h, W + 1600, 2 * h); }
+function clouds(t, y0, y1, n, c, rim, speed, seed, dx = 0, alpha = 1) {
+  if (alpha <= 0) return;
+  const bl = [];
+  for (let i = 0; i < n * 2; i++) { const r = 40 + hash(i + seed) * 110, y = lerp(y0, y1, Math.pow(hash(i * 3.1 + seed), 1.3)), span = W + 1400, x = ((hash(i * 7.7 + seed) * span + t * speed * (.6 + hash(i) * .8)) % span) - 700 + dx; bl.push([x, y, r]); }
+  C.save(); C.globalAlpha = alpha; C.filter = 'blur(9px)';
+  C.fillStyle = rgb(rim); C.beginPath(); for (const [x, y, r] of bl) { C.moveTo(x + r * 2, y - 7); C.ellipse(x, y - 7, r * 2, r * .72, 0, 0, 7); } C.fill();
+  const g = C.createLinearGradient(0, y0 - 120, 0, y1 + 120); g.addColorStop(0, rgb(mix(c, rim, .25))); g.addColorStop(1, rgb(c));
+  C.fillStyle = g; C.beginPath(); for (const [x, y, r] of bl) { C.moveTo(x + r * 2, y); C.ellipse(x, y, r * 2, r * .72, 0, 0, 7); } C.fill();
+  C.restore();
+}
+function rays(x, y, len, spread, n, c, a, t, seed = 0) {
+  if (a <= 0.003) return; C.save(); C.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < n; i++) { const an = Math.PI / 2 + (hash(i + seed) - .5) * spread + Math.sin(t * .3 + i) * .02, w = .02 + hash(i * 3 + seed) * .05, L = len * (.6 + hash(i * 5 + seed) * .5);
+    const g = C.createLinearGradient(x, y, x + Math.cos(an) * L, y + Math.sin(an) * L); g.addColorStop(0, rgb(c, a * (.5 + .5 * hash(i * 9 + seed)) * (.75 + .25 * Math.sin(t * 1.1 + i * 2)))); g.addColorStop(1, rgb(c, 0)); C.fillStyle = g;
+    C.beginPath(); C.moveTo(x, y); C.lineTo(x + Math.cos(an - w) * L, y + Math.sin(an - w) * L); C.lineTo(x + Math.cos(an + w) * L, y + Math.sin(an + w) * L); C.fill(); }
+  C.restore();
+}
+function palm(x, y, h, lean, t, c, seed = 0) {
+  const sw = (Math.sin(t * 1.4 + seed) * .5 + Math.sin(t * 2.3 + seed * 2) * .25) * WIND * .08 + WIND * .05;
+  const tx = x + (lean + sw) * h, ty = y - h, mx = x + lean * h * .15, my = y - h * .55;
+  const pt = s => [(1 - s) * (1 - s) * x + 2 * (1 - s) * s * mx + s * s * tx, (1 - s) * (1 - s) * y + 2 * (1 - s) * s * my + s * s * ty];
+  C.fillStyle = rgb(c); C.beginPath(); const L = [], R = [];
+  for (let i = 0; i <= 12; i++) { const s = i / 12, [px, py] = pt(s), [qx, qy] = pt(Math.min(1, s + .01)), dx = qx - px, dy = qy - py, d = Math.hypot(dx, dy) || 1, w = h * lerp(.032, .016, s) * (1 + (i % 2) * .08); L.push([px - dy / d * w, py + dx / d * w]); R.push([px + dy / d * w, py - dx / d * w]); }
+  C.moveTo(...L[0]); L.forEach(p => C.lineTo(...p)); R.reverse().forEach(p => C.lineTo(...p)); C.fill();
+  C.strokeStyle = rgb(c); C.lineCap = 'round';
+  for (let f = 0; f < 10; f++) {
+    const a0 = -Math.PI / 2 + (f / 9 - .5) * 5.2 + (hash(f + seed) - .5) * .3 + sw * 2.2, len = h * (.36 + hash(f * 2 + seed) * .12), droop = .55 + Math.abs(Math.cos(a0)) * .4 + WIND * .1;
+    const sp = s => [tx + Math.cos(a0) * s * len, ty + Math.sin(a0) * s * len * .8 + s * s * len * droop];
+    C.lineWidth = h * .012; C.beginPath(); C.moveTo(tx, ty); for (let s = .1; s <= 1.001; s += .1) C.lineTo(...sp(s)); C.stroke();
+    C.lineWidth = Math.max(1.5, h * .0055); C.beginPath();
+    for (let s = .12; s <= 1; s += .055) { const [px, py] = sp(s), [qx, qy] = sp(s + .02), dx = qx - px, dy = qy - py, d = Math.hypot(dx, dy) || 1, l = h * .1 * (1 - s * .65), fl = Math.sin(t * 6 + s * 9 + f) * .12 * WIND;
+      for (const sd of [-1, 1]) { const nx = -dy / d * sd, ny = dx / d * sd; C.moveTo(px, py); C.quadraticCurveTo(px + (nx * .4 + dx / d * .3) * l, py + (ny * .4 + dy / d * .3) * l, px + (nx * .35 + dx / d * .55) * l, py + (ny * .35 + dy / d * .55 + .75 + fl) * l); } }
+    C.stroke();
+  }
+}
+function branch(x, y, a, len, w, d, seed, c, tip) {
+  const x2 = x + Math.sin(a) * len, y2 = y - Math.cos(a) * len;
+  C.strokeStyle = rgb(c); C.lineWidth = w; C.lineCap = 'round'; C.beginPath(); C.moveTo(x, y); C.quadraticCurveTo(x + Math.sin(a + .2) * len * .5, y - Math.cos(a + .2) * len * .5, x2, y2); C.stroke();
+  if (d === 0) { tip && tip(x2, y2, seed); return; }
+  branch(x2, y2, a - .3 - hash(seed) * .35, len * (.68 + hash(seed * 1.7) * .12), w * .66, d - 1, seed * 2 + 1, c, tip);
+  branch(x2, y2, a + .28 + hash(seed * 3.3) * .35, len * (.66 + hash(seed * 2.9) * .12), w * .64, d - 1, seed * 2 + 2, c, tip);
+}
+function grass(y, n, h, c, t, seed = 0) {
+  C.fillStyle = rgb(c); C.fillRect(-800, y, W + 1600, H + 900);
+  C.strokeStyle = rgb(c); C.lineWidth = 3.2; C.lineCap = 'round'; C.beginPath();
+  for (let i = 0; i < n; i++) { const x = -500 + hash(i + seed) * (W + 1000), hh = h * (.35 + hash(i * 2 + seed) * .9), b = Math.sin(t * 2.2 + x * .013) * .18 * WIND + WIND * .25 + (hash(i * 5) - .5) * .4, yy = y + hash(i * 7 + seed) * 30;
+    C.moveTo(x, yy); C.quadraticCurveTo(x + b * hh * .3, yy - hh * .55, x + b * hh, yy - hh); }
+  C.stroke();
+}
+function stiltHouse(x, y, w, h, c, win, t, cK = 0, seed = 0) {
+  const sh = h * .3;
+  C.save(); C.fillStyle = rgb(c);
+  if (cK > 0) { C.translate(x - w / 2, y); C.rotate(cK * .42); C.translate(-(x - w / 2), -y); C.translate(cK * w * .05, cK * sh * .95); }
+  for (let k = 0; k < 4; k++) { const px = x - w / 2 + w * (.04 + k * .3); C.fillRect(px - h * .02, y - sh, h * .04, sh * (1 - cK * .85)); }
+  C.fillRect(x - w / 2 - w * .04, y - sh - h * .02, w * 1.08, h * .03);                       // floor beam
+  C.fillRect(x - w / 2, y - sh - h * .44, w, h * .44);                                        // body
+  if (win > 0) { const ww = w * .2, wh = h * .17, wx = x - w * .25, wy = y - sh - h * .34; C.fillStyle = rgb(mix('#ff9a3c', '#ffd890', .4), win); C.fillRect(wx - ww / 2, wy, ww, wh); C.fillStyle = rgb(c); C.fillRect(wx - 2, wy, 4, wh); C.fillRect(wx - ww / 2, wy + wh / 2 - 2, ww, 4); glow(wx, wy + wh / 2, w * .9, [255, 160, 70], .32 * win); C.fillStyle = rgb(c); }
+  C.save(); if (cK > 0) { C.translate(x + w * .3, y - sh - h * .44); C.rotate(-cK * .55); C.translate(-(x + w * .3), -(y - sh - h * .44)); C.translate(0, cK * h * .25); }
+  C.beginPath(); C.moveTo(x - w * .66, y - sh - h * .4); C.lineTo(x + w * .66, y - sh - h * .4); C.lineTo(x + w * .1, y - sh - h); C.lineTo(x - w * .1, y - sh - h); C.closePath(); C.fill();
+  C.fillRect(x + w * .08, y - sh - h * 1.08, h * .03, h * .12);                               // ridge post
+  C.restore(); C.restore();
+  // stairs
+  if (cK === 0) { C.strokeStyle = rgb(c); C.lineWidth = h * .025; C.beginPath(); C.moveTo(x + w * .3, y - sh); C.lineTo(x + w * .55, y); C.stroke(); }
+}
+function puff(x, y, r, c, a) { const g = C.createRadialGradient(x, y, 0, x, y, r); g.addColorStop(0, rgb(c, a)); g.addColorStop(1, rgb(c, 0)); C.fillStyle = g; C.fillRect(x - r, y - r, 2 * r, 2 * r); }
+function moonDisc(x, y, r, c, a) { glow(x, y, r * 7, c, .25 * a); glow(x, y, r * 2.2, c, .5 * a); disc(x, y, r, mix(c, '#ffffff', .5), a); }
+function sunDisc(x, y, r, a = 1) { glow(x, y, r * 9, [255, 170, 90], .35 * a, .2); glow(x, y, r * 3, [255, 210, 140], .55 * a); disc(x, y, r, [255, 246, 220], a); }
+
+// ---------------------------------------------------------------- weather
+function rain(t, n, a, c = [170, 190, 235], ang = .18) {
+  if (n <= 0 || a <= 0) return;
+  C.save(); C.lineCap = 'round';
+  for (let d = 0; d < 3; d++) {
+    C.strokeStyle = rgb(c, a * (.35 + d * .3)); C.lineWidth = 1 + d * .9; C.beginPath();
+    for (let i = d; i < n; i += 3) { const sp = 1900 + d * 700, len = 40 + d * 34, x0 = hash(i * 1.3) * (W + 600) - 300, y = ((hash(i * 2.7) * (H + 300) + t * sp) % (H + 300)) - 150, x = x0 - (y + 150) * ang;
+      C.moveTo(x, y); C.lineTo(x + Math.sin(ang) * len, y - Math.cos(ang) * len); }
+    C.stroke();
+  }
+  C.restore();
+}
+function splashes(t, y0, y1, n, c, a) { if (a <= 0) return; C.strokeStyle = rgb(c, a); C.lineWidth = 1.6; C.beginPath(); for (let i = 0; i < n; i++) { const ph = (t * 2.2 + hash(i)) % 1, x = hash(i * 3.3 + Math.floor(t * 2.2 + hash(i))) * (W + 200) - 100, y = lerp(y0, y1, hash(i * 7.1 + Math.floor(t * 2.2 + hash(i)))), r = 4 + ph * 16; C.moveTo(x + r, y); C.ellipse(x, y, r, r * .3, 0, Math.PI, 2 * Math.PI); } C.stroke(); }
+function motes(t, n, c, a, y0 = 0, y1 = H, seed = 0) { C.save(); C.globalCompositeOperation = 'lighter'; for (let i = 0; i < n; i++) { const sp = 18 + hash(i + seed) * 40, y = y1 - ((hash(i * 3 + seed) * (y1 - y0) + t * sp) % (y1 - y0)), x = hash(i * 7 + seed) * W + Math.sin(t * .7 + i) * 26, r = 1.5 + hash(i * 11 + seed) * 3.5, tw = .5 + .5 * Math.sin(t * 3 + i * 1.7); C.fillStyle = rgb(c, a * tw); C.beginPath(); C.arc(x, y, r, 0, 7); C.fill(); C.fillStyle = rgb(c, a * tw * .15); C.beginPath(); C.arc(x, y, r * 4, 0, 7); C.fill(); } C.restore(); }
+function birds(t, n, x0, y0, vx, s, c, seed = 0) { C.strokeStyle = rgb(c); C.lineWidth = 2.4; C.lineCap = 'round'; C.beginPath(); for (let i = 0; i < n; i++) { const x = x0 + t * vx + (hash(i + seed) - .5) * 260 + i * 30 * Math.sign(vx), y = y0 + (hash(i * 3 + seed) - .5) * 160 + Math.sin(t * 1.5 + i) * 8, f = Math.sin(t * 9 + i * 1.3) * .6, r = s * (.7 + hash(i * 5 + seed) * .5); C.moveTo(x - r, y - r * f * .6); C.quadraticCurveTo(x - r * .4, y - r * .2, x, y); C.quadraticCurveTo(x + r * .4, y - r * .2, x + r, y - r * f * .6); } C.stroke(); }
+function boltPath(x0, y0, y1, seed) { const p = [[x0, y0]]; let x = x0, y = y0; while (y < y1) { y += 30 + hash(seed + y) * 60; x += (hash(seed * 3 + y) - .5) * 90; p.push([x, y]); } return p; }
+function bolt(x0, y0, y1, seed, a) {
+  if (a <= .02) return; const p = boltPath(x0, y0, y1, seed);
+  C.save(); C.globalCompositeOperation = 'lighter'; C.lineJoin = 'round';
+  for (const [w, al] of [[22, .08], [9, .25], [3, 1]]) { C.strokeStyle = rgb([210, 220, 255], al * a); C.lineWidth = w; C.beginPath(); p.forEach(([x, y], i) => i ? C.lineTo(x, y) : C.moveTo(x, y)); C.stroke(); }
+  C.lineWidth = 2; C.strokeStyle = rgb([200, 210, 255], .6 * a); C.beginPath(); for (let k = 2; k < p.length - 1; k += 3) { const [x, y] = p[k]; let bx = x, by = y; C.moveTo(x, y); for (let j = 0; j < 4; j++) { bx += (hash(seed + k * 9 + j) - .3) * 60; by += 40; C.lineTo(bx, by); } } C.stroke();
+  C.restore();
+}
+const flashAt = (t, list) => { let f = 0; for (const s of list) { const d = t - s; if (d >= 0 && d < .7) f = Math.max(f, Math.exp(-d * 7) + (d > .12 && d < .2 ? .6 : 0)); } return f; };
+function flashFill(f, c = [180, 195, 255]) { if (f <= .01) return; C.save(); C.globalCompositeOperation = 'lighter'; C.fillStyle = rgb(c, .35 * f); C.fillRect(0, 0, W, H); C.restore(); }
+
+// ---------------------------------------------------------------- the man (articulated silhouette, side view, faces +x)
+const POSE = {
+  stand: { t: 0, h: .05, tl: .07, sl: .02, tr: -.07, sr: -.02, ua: .06, fa: .04, ub: .3, fb: 1.05 },
+  bow: { t: .1, h: .45, tl: .07, sl: .02, tr: -.06, sr: -.02, ua: .08, fa: .1, ub: .22, fb: .75 },
+  look: { t: -.06, h: -.5, tl: .07, sl: .02, tr: -.07, sr: -.02, ua: .02, fa: 0, ub: .35, fb: 1.15 },
+  sit: { t: -.04, h: .38, tl: 1.5, sl: .12, tr: 1.42, sr: .02, ua: .5, fa: 1.25, ub: .62, fb: 1.4 },
+  kneel: { t: .22, h: .55, tl: 1.45, sl: .02, tr: -.12, sr: -1.52, ua: .28, fa: .4, ub: .38, fb: .55 },
+  reach: { t: .38, h: .5, tl: 1.45, sl: .02, tr: -.12, sr: -1.52, ua: .85, fa: 1.05, ub: .95, fb: 1.15 },
+  kneelUp: { t: .02, h: -.1, tl: 1.5, sl: .02, tr: -.1, sr: -1.52, ua: .1, fa: .1, ub: .4, fb: 1.25 },
+  flinch: { t: -.18, h: -.25, tl: .25, sl: -.2, tr: -.22, sr: -.05, ua: 2.4, fa: 2.95, ub: 2.1, fb: 3.0 },
+  dua: { t: 0, h: .18, tl: .06, sl: 0, tr: -.06, sr: 0, ua: .55, fa: 2.45, ub: .6, fb: 2.55 },
+};
+const lp = (A, B, k) => { const o = {}; for (const n in A) o[n] = lerp(A[n], B[n], k); return o; };
+function walkPose(ph, base = POSE.stand) {
+  const s = Math.sin(ph), c = Math.cos(ph);
+  return { ...base, tl: .4 * s, tr: -.4 * s, sl: .4 * s - .65 * clamp(-Math.sin(ph + 1.3)), sr: -.4 * s - .65 * clamp(Math.sin(ph + 1.3)), ua: -.32 * s, fa: -.32 * s + .25, t: .05, bob: Math.abs(c) };
+}
+const V = (a, l) => [Math.sin(a) * l, Math.cos(a) * l];
+const add = (p, q) => [p[0] + q[0], p[1] + q[1]];
+function hull(pts) { pts = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]); const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]); const lo = [], up = []; for (const p of pts) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); } for (const p of pts.slice().reverse()) { while (up.length >= 2 && cr(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop(); up.push(p); } return lo.slice(0, -1).concat(up.slice(0, -1)); }
+function joints(P, s) {
+  const T = .3 * s, TH = .245 * s, SH = .235 * s, UA = .165 * s, FA = .155 * s, HR = .063 * s, NK = .03 * s;
+  const hip = [0, 0];
+  const kA = add(hip, V(P.tl, TH)), aA = add(kA, V(P.sl, SH)), kB = add(hip, V(P.tr, TH)), aB = add(kB, V(P.sr, SH));
+  const neck = [Math.sin(P.t) * T, -Math.cos(P.t) * T], sh = [neck[0] * .9, neck[1] * .9];
+  const hd = add(neck, [Math.sin(P.t + P.h * .6) * (NK + HR * .9), -Math.cos(P.t + P.h * .6) * (NK + HR * .9)]);
+  const eA = add(sh, V(P.ua, UA)), hA = add(eA, V(P.fa, FA)), eB = add(sh, V(P.ub, UA)), hB = add(eB, V(P.fb, FA));
+  let low = Math.max(aA[1], aB[1]) + .022 * s; for (const k of [kA, kB]) low = Math.max(low, k[1] + .03 * s);
+  low += (P.bob || 0) * .012 * s;
+  const J = { hip, kA, aA, kB, aB, neck, sh, hd, eA, hA, eB, hB, HR, s, P };
+  for (const n of ['hip', 'kA', 'aA', 'kB', 'aB', 'neck', 'sh', 'hd', 'eA', 'hA', 'eB', 'hB']) J[n] = [J[n][0], J[n][1] - low];
+  return J;
+}
+function drawBody(J, c, dx = 0, dy = 0) {
+  const { s, HR, P } = J, o = p => [p[0] + dx, p[1] + dy];
+  C.fillStyle = rgb(c); C.strokeStyle = rgb(c); C.lineCap = 'round'; C.lineJoin = 'round';
+  const limb = (a, b, w) => { C.lineWidth = w; C.beginPath(); C.moveTo(...o(a)); C.lineTo(...o(b)); C.stroke(); };
+  // far arm, far leg
+  limb(J.sh, J.eA, .05 * s); limb(J.eA, J.hA, .042 * s); disc(...o(J.hA), .026 * s, c);
+  limb(J.hip, J.kB, .075 * s); limb(J.kB, J.aB, .058 * s); limb(J.hip, J.kA, .075 * s); limb(J.kA, J.aA, .058 * s);
+  for (const a of [J.aA, J.aB]) { C.beginPath(); C.ellipse(...o([a[0] + .03 * s, a[1] + .008 * s]), .05 * s, .02 * s, 0, 0, 7); C.fill(); }
+  // sarong
+  const td = [Math.sin(P.t), -Math.cos(P.t)], pr = [-td[1], td[0]];
+  const hem = (k, a) => [lerp(k[0], a[0], .72), lerp(k[1], a[1], .72)];
+  const sar = hull([[J.hip[0] + pr[0] * .068 * s, J.hip[1] + pr[1] * .068 * s], [J.hip[0] - pr[0] * .068 * s, J.hip[1] - pr[1] * .068 * s],
+    [J.kA[0] + .042 * s, J.kA[1]], [J.kA[0] - .042 * s, J.kA[1]], [J.kB[0] + .042 * s, J.kB[1]], [J.kB[0] - .042 * s, J.kB[1]],
+    add(hem(J.kA, J.aA), [.046 * s, 0]), add(hem(J.kA, J.aA), [-.04 * s, 0]), add(hem(J.kB, J.aB), [.046 * s, 0]), add(hem(J.kB, J.aB), [-.04 * s, 0])]);
+  C.beginPath(); sar.forEach((p, i) => i ? C.lineTo(...o(p)) : C.moveTo(...o(p))); C.closePath(); C.fill(); C.lineWidth = .025 * s; C.stroke();
+  // koko
+  const sw = .082 * s, hw = .07 * s;
+  const kok = [[J.sh[0] + pr[0] * sw, J.sh[1] + pr[1] * sw], [J.sh[0] - pr[0] * sw, J.sh[1] - pr[1] * sw], [J.hip[0] + pr[0] * hw + td[0] * -.06 * s, J.hip[1] + pr[1] * hw - td[1] * .06 * s], [J.hip[0] - pr[0] * hw - td[0] * .06 * s, J.hip[1] - pr[1] * hw - td[1] * .06 * s], add(J.neck, [0, .01 * s])];
+  C.beginPath(); hull(kok).forEach((p, i) => i ? C.lineTo(...o(p)) : C.moveTo(...o(p))); C.closePath(); C.fill(); C.lineWidth = .045 * s; C.stroke();
+  limb(J.sh, J.neck, .036 * s);
+  // head + peci
+  const ha = P.t + P.h;
+  disc(...o(J.hd), HR, c);
+  C.save(); C.translate(...o(J.hd)); C.rotate(ha * .9);
+  C.beginPath(); C.moveTo(-HR * 1.0, -HR * .3); C.lineTo(HR * 1.0, -HR * .3); C.lineTo(HR * .92, -HR * 1.05); C.lineTo(-HR * .92, -HR * 1.05); C.closePath(); C.fill();
+  C.beginPath(); C.moveTo(HR * .9, HR * .1); C.quadraticCurveTo(HR * 1.16, HR * .25, HR * .86, HR * .42); C.fill();   // nose
+  C.beginPath(); C.ellipse(HR * .25, HR * .72, HR * .55, HR * .3, .3, 0, 7); C.fill();   // jaw
+  C.restore();
+  // near arm
+  limb(J.sh, J.eB, .052 * s); limb(J.eB, J.hB, .044 * s); disc(...o(J.hB), .027 * s, c);
+}
+// draw the man; returns the world position of the near hand
+function man(x, y, s, P, { flip = 1, c = '#05060b', rims = [] } = {}) {
+  const J = joints(P, s);
+  C.save(); C.translate(x, y); C.scale(flip, 1);
+  C.save(); C.globalCompositeOperation = 'source-over'; for (const r of rims) drawBody(J, r.c, r.dx * flip, r.dy); C.restore();
+  drawBody(J, c);
+  C.restore();
+  return { hand: [x + J.hB[0] * flip, y + J.hB[1]], far: [x + J.hA[0] * flip, y + J.hA[1]], head: [x + J.hd[0] * flip, y + J.hd[1]], J };
+}
+// the pelita: a small oil lamp, its flame the warm heart of every frame
+function lamp(x, y, s, k, t, { held = true, c = '#05060b', pool = 0 } = {}) {
+  const fl = .85 + .1 * Math.sin(t * 17) + .05 * Math.sin(t * 31 + 1);
+  if (held) { C.strokeStyle = rgb(c); C.lineWidth = s * .006; C.beginPath(); C.moveTo(x, y); C.lineTo(x, y + s * .05); C.stroke(); y += s * .05; }
+  const r = s * .035;
+  if (k > 0 && pool > 0) glow(x, y + s * .25, s * 1.1 * pool, [255, 150, 60], .2 * k);
+  C.fillStyle = rgb(c); C.beginPath(); C.ellipse(x, y + r * 1.4, r * 1.1, r * .9, 0, 0, 7); C.fill();
+  C.fillRect(x - r * .45, y + r * .2, r * .9, r * .5); C.fillRect(x - r * .9, y + r * 2.1, r * 1.8, r * .35);
+  if (k > 0) {
+    const fx = x + Math.sin(t * 7) * r * .08, fy = y - r * .3, fh = r * 1.7 * k * fl;
+    glow(fx, fy, s * 1.7 * k, [255, 140, 50], .34 * k * fl, .15);
+    glow(fx, fy, s * .45 * k, [255, 200, 120], .7 * k * fl);
+    C.fillStyle = rgb([255, 190, 90], .95); C.beginPath(); C.moveTo(fx, fy - fh); C.quadraticCurveTo(fx + r * .55, fy - fh * .3, fx, fy + r * .25); C.quadraticCurveTo(fx - r * .55, fy - fh * .3, fx, fy - fh); C.fill();
+    C.fillStyle = rgb([255, 250, 225]); C.beginPath(); C.ellipse(fx, fy - fh * .28, r * .18, fh * .3, 0, 0, 7); C.fill();
+  }
+  return [x, y - r * .3];
+}
+function smoke(x, y, t, t0, dur, s) { const a = t - t0; if (a < 0 || a > dur) return; C.save(); for (let i = 0; i < 9; i++) { const u = ((a * .6 + i / 9) % 1), al = (1 - u) * .22 * (1 - a / dur); C.fillStyle = rgb([170, 170, 185], al); C.beginPath(); C.arc(x + Math.sin(u * 6 + i) * s * .06 * u, y - u * s * .5, s * (.012 + u * .05), 0, 7); C.fill(); } C.restore(); }
+
+// ---------------------------------------------------------------- SHOTS
+// 1 · night storm over the village (fear)
+function s1(t) {
+  WIND = .9; const k = eio(seg(t, 0, 5.4)), open = aim(590, 1250, .62, 1.5);
+  CAM = { x: lerp(open.x, 20, k), y: lerp(open.y, 30, k), z: lerp(1.5, 1.22, k) };
+  const f = flashAt(t, [0, 1.0, 2.4, 3.45]);
+  sky([[0, '#04061a'], [.32, '#0f1840'], [.58, '#26306a'], [.7, '#4a3a78'], [.78, '#1e1a3a'], [1, '#07060f']]);
+  layer(.04, () => { glow(800, 470, 480, [120, 140, 220], .3); clouds(t, 160, 520, 26, '#080b22', '#2c3a72', 46, 1); clouds(t, 520, 880, 22, '#0c1030', '#3a3f80', 70, 9); });
+  layer(.05, () => { bolt(840, 300, 1180, 17, f); bolt(220, 420, 1150, 41, flashAt(t, [3.45])); });
+  layer(.14, () => { ridge(1235, 80, .0035, 11, mix('#1c2452', '#8a9ae0', f * .4)); for (const hx of [180, 330, 760, 930]) { const y = ridgeY(hx, 1235, 80, .0035, 11); stiltHouse(hx, y + 6, 70, 80, mix('#1c2452', '#8a9ae0', f * .4), hx === 330 || hx === 930 ? .9 : 0, t); } });
+  fog(1250, 120, [70, 80, 140], .35);
+  layer(.32, () => { const c = mix('#0f1430', '#5a68b0', f * .35); ridge(1360, 130, .005, 3, c); for (const [px, h, l] of [[60, 420, .08], [150, 330, -.1], [880, 460, -.04], [990, 380, .1]]) palm(px, ridgeY(px, 1360, 130, .005, 3) + 10, h, l, t, c, px); });
+  fog(1420, 110, [60, 70, 130], .3);
+  let hand;
+  layer(.62, () => { ridge(1580, 50, .003, 21, mix('#06081a', '#2a3060', f * .3)); const y = ridgeY(560, 1580, 50, .003, 21);
+    const m = man(560, y + 4, 370, lp(POSE.stand, POSE.look, ss(seg(t, 1.0, 1.6)) * (1 - ss(seg(t, 2.8, 3.6)))), { c: '#04050c', rims: [{ c: [255, 170, 90], dx: 2.5, dy: 0 }, { c: mix('#4a5ab0', '#c8d4ff', f), dx: -2, dy: -2 }] });
+    lamp(...m.hand, 370, 1, t, { pool: 1 }); });
+  layer(1, () => grass(1800, 220, 90, '#020309', t, 5));
+  rain(t, 330, .42, [160, 180, 235], .22); flashFill(f);
+}
+// 2 · hunger: he sits on the porch of his stilt house, an empty bowl beside the lamp
+function s2(t) {
+  WIND = .6; const k = eio(seg(t, 5.0, 9.8)), f = flashAt(t, [7.6]), toLamp = aim(560, 1240, .6, 1.4);
+  CAM = { x: lerp(40, toLamp.x, k), y: lerp(40, toLamp.y, k), z: lerp(1.05, 1.4, k) };
+  SHAKE = [Math.sin(t * 61) * 10 * f, Math.cos(t * 53) * 8 * f];
+  sky([[0, '#060a22'], [.4, '#16224e'], [.66, '#2f3a72'], [.8, '#1a1a3a'], [1, '#08070f']]);
+  layer(.04, () => { moonDisc(300, 560, 46, [190, 205, 255], .75); clouds(t, 380, 760, 18, '#0b1030', '#4a5aa0', 26, 4); });
+  layer(.15, () => { ridge(1300, 70, .004, 31, '#141c44'); palm(140, 1290, 380, .06, t, '#141c44', 2); palm(260, 1300, 300, -.08, t, '#141c44', 3); });
+  fog(1320, 120, [60, 70, 130], .32);
+  let hand;
+  layer(.6, () => {
+    const c = '#05060d', fy = 1420;
+    C.fillStyle = rgb(c);
+    C.fillRect(330, 760, 1100, 660);                                                 // house wall
+    C.beginPath(); C.moveTo(230, 790); C.lineTo(1400, 790); C.lineTo(1400, 560); C.lineTo(560, 560); C.closePath(); C.fill(); // eave
+    C.fillRect(300, fy - 14, 1200, 26);                                               // porch floor
+    for (const px of [350, 560, 800, 1000]) C.fillRect(px - 10, fy, 20, 400);         // stilts
+    C.fillRect(-800, 1800, W + 1600, 900);
+    // window behind him: warm, but dim
+    C.fillStyle = rgb([255, 170, 80], .5); C.fillRect(720, 900, 150, 170); C.fillStyle = rgb(c); C.fillRect(792, 900, 6, 170); C.fillRect(720, 982, 150, 6); glow(795, 985, 420, [255, 150, 60], .18);
+    // drips off the eave
+    C.strokeStyle = rgb([170, 190, 235], .5); C.lineWidth = 2; C.beginPath(); for (let i = 0; i < 26; i++) { const x = 240 + i * 22 + hash(i) * 10, p = (t * 1.6 + hash(i * 3)) % 1, y = 800 + p * 1000; C.moveTo(x, y); C.lineTo(x, y + 26); } C.stroke();
+    const L = lamp(560, fy - 34, 300, .9, t, { held: false, pool: .8 });
+    const P = lp(POSE.sit, { ...POSE.sit, h: .55, t: .05 }, ss(seg(t, 6.3, 7.8)));
+    man(430, fy - 2, 360, { ...P, t: P.t + Math.sin(t * 1.3) * .01 }, { flip: 1, c, rims: [{ c: [255, 170, 90], dx: 2.6, dy: 0 }, { c: [90, 110, 190], dx: -2, dy: -1.5 }] });
+  });
+  rain(t, 220, .35, [150, 170, 225], .1); flashFill(f); SHAKE = [0, 0];
+}
+// 3 · wealth: the shuttered market street, a lantern swinging dead
+function s3(t) {
+  WIND = .7; const lt = t - 9.5, wx = lerp(880, 420, seg(lt, 0, 2.6));
+  CAM = { x: (wx - 540) * .7 + 30, y: 30, z: 1.12 };
+  sky([[0, '#0b0a26'], [.4, '#2a2052'], [.62, '#5a3a6e'], [.72, '#7a4a6a'], [.8, '#241a36'], [1, '#09070f']]);
+  layer(.04, () => { clouds(t, 300, 700, 20, '#160f30', '#6a4a80', 30, 12); });
+  layer(.18, () => { ridge(1300, 40, .004, 5, '#2a1f44'); for (let i = 0; i < 9; i++) stiltHouse(-300 + i * 230, 1300 - hash(i) * 20, 120 + hash(i * 3) * 50, 120, '#2a1f44', hash(i * 9) > .7 ? .5 : 0, t); });
+  fog(1330, 140, [110, 80, 140], .3);
+  layer(.55, () => {
+    const c = '#06050c', gy = 1560; C.fillStyle = rgb(c); C.fillRect(-900, gy, W + 1800, 900);
+    for (let i = 0; i < 6; i++) {
+      const x = -520 + i * 330, w = 290, h = 340; C.fillStyle = rgb(c); C.fillRect(x, gy - h, w, h);
+      C.fillStyle = rgb([120, 90, 150], .25); for (let r = 0; r < 8; r++) C.fillRect(x + 20, gy - h + 120 + r * 26, w - 40, 3);   // shutter slats
+      C.fillStyle = rgb(c); C.save(); C.translate(x, gy - h);
+      if (i === 3) { C.rotate(.35 + Math.sin(t * 2.4) * .05); }                    // a torn awning hangs down
+      C.beginPath(); C.moveTo(-14, 0); C.lineTo(w + 14, 0); C.lineTo(w + 40, 70); C.lineTo(-40, 70); C.closePath(); C.fill(); C.restore();
+      C.fillRect(x + w / 2 - 70, gy - h - 60, 140, 46);                              // sign
+    }
+    // dead lantern swinging
+    const lx = 330, ly = 1170, a = Math.sin(t * 2.2) * .28; C.strokeStyle = rgb(c); C.lineWidth = 3; C.beginPath(); C.moveTo(lx, ly); C.lineTo(lx + Math.sin(a) * 120, ly + Math.cos(a) * 120); C.stroke();
+    C.fillStyle = rgb(c); C.beginPath(); C.ellipse(lx + Math.sin(a) * 140, ly + Math.cos(a) * 140, 24, 32, -a, 0, 7); C.fill();
+    // crates
+    for (const [cx, w, h] of [[120, 90, 70], [190, 70, 120], [760, 110, 80], [1180, 90, 90]]) C.fillRect(cx, gy - h, w, h);
+    const ph = lt * 6.2, m = man(wx, gy, 390, { ...walkPose(ph, POSE.bow), h: lerp(.4, -.35, .5 + .5 * Math.sin(lt * 3.2)), ub: .25, fb: .95 }, { flip: -1, c, rims: [{ c: [255, 170, 90], dx: -2.5, dy: 0 }, { c: [150, 110, 190], dx: 2, dy: -1.5 }] });
+    lamp(...m.hand, 390, .8, t, { pool: .7 });
+  });
+  layer(1, () => { C.fillStyle = rgb('#020205'); C.fillRect(-900, 1830, W + 1800, 400); });
+  rain(t, 140, .28, [170, 150, 210], .12);
+}
+// 4 · lives: graves under a kamboja tree in moonlit mist
+function s4(t) {
+  WIND = .25; const lt = t - 12.8;
+  CAM = { x: lerp(40, -40, seg(lt, 0, 3.2)), y: 0, z: lerp(1.06, 1.14, seg(lt, 0, 3.2)) };
+  sky([[0, '#051520'], [.4, '#0f3040'], [.62, '#2f5a64'], [.74, '#5a8480'], [.82, '#183038'], [1, '#050b0e']]);
+  layer(.04, () => { moonDisc(760, 620, 70, [210, 240, 235], .9); clouds(t, 420, 780, 12, '#0c2430', '#5a8a90', 14, 21, 0, .8); });
+  layer(.15, () => { ridge(1300, 60, .004, 51, '#173540'); for (let i = 0; i < 14; i++) { const x = -200 + i * 110 + hash(i) * 40; C.fillStyle = rgb('#173540'); C.fillRect(x, 1270 - hash(i * 3) * 30, 8, 60); } });
+  fog(1320, 160, [120, 170, 170], .38);
+  layer(.4, () => { const c = '#0c1e26'; ridge(1430, 30, .004, 61, c); for (let i = 0; i < 9; i++) { const x = -150 + i * 170; C.fillStyle = rgb(c); C.beginPath(); C.ellipse(x, 1420, 60, 14, 0, 0, 7); C.fill(); for (const d of [-40, 40]) { C.beginPath(); C.moveTo(x + d - 7, 1420); C.lineTo(x + d - 7, 1376); C.quadraticCurveTo(x + d, 1366, x + d + 7, 1376); C.lineTo(x + d + 7, 1420); C.fill(); } } });
+  fog(1460, 120, [110, 160, 160], .3);
+  layer(.62, () => {
+    const c = '#03080b', gy = 1640; C.fillStyle = rgb(c); C.fillRect(-900, gy, W + 1800, 900);
+    // kamboja tree
+    branch(140, gy, .12, 300, 44, 5, 3, c, (x, y, sd) => { C.fillStyle = rgb(c); for (let i = 0; i < 4; i++) { C.beginPath(); C.ellipse(x + (hash(sd + i) - .5) * 60, y + (hash(sd * 2 + i) - .5) * 40, 34, 16, hash(sd * 3 + i) * 3, 0, 7); C.fill(); } if (hash(sd) > .35) { disc(x + 10, y - 6, 7, [245, 240, 225]); disc(x + 10, y - 6, 2.5, [240, 200, 90]); } });
+    // the two graves he stands by
+    for (const [gx, s] of [[560, 1], [330, 1.2]]) { C.fillStyle = rgb(c); C.beginPath(); C.ellipse(gx, gy, 150 * s, 30 * s, 0, Math.PI, 0); C.fill(); for (const d of [-115, 115]) { const x = gx + d * s; C.beginPath(); C.moveTo(x - 16 * s, gy - 10); C.lineTo(x - 16 * s, gy - 100 * s); C.quadraticCurveTo(x, gy - 128 * s, x + 16 * s, gy - 100 * s); C.lineTo(x + 16 * s, gy - 10); C.fill(); C.strokeStyle = rgb([140, 200, 200], .35); C.lineWidth = 2; C.beginPath(); C.moveTo(x + 16 * s, gy - 12); C.lineTo(x + 16 * s, gy - 100 * s); C.stroke(); } }
+    const m = man(840, gy, 390, { ...POSE.bow, h: .6 + Math.sin(t) * .02, ub: .1, fb: .25 }, { flip: -1, c, rims: [{ c: [255, 170, 90], dx: -2.5, dy: 0 }, { c: [140, 200, 200], dx: 2, dy: -2 }] });
+    lamp(...m.hand, 390, .75, t, { pool: .6 });
+  });
+  // falling petals
+  C.fillStyle = rgb([240, 236, 225], .9); for (let i = 0; i < 16; i++) { const t0 = 12.6 + hash(i) * 2.6, a = t - t0; if (a < 0) continue; const x = 60 + hash(i * 3) * 600 + Math.sin(a * 2 + i) * 30 + a * 40, y = 820 + hash(i * 5) * 300 + a * 260; if (y > 1900) continue; C.save(); C.translate(x, y); C.rotate(a * 3 + i); C.beginPath(); C.ellipse(0, 0, 9, 5, 0, 0, 7); C.fill(); C.restore(); }
+  layer(1, () => { fog(1760, 160, [90, 140, 140], .25); });
+}
+// 5 · fruit: a blood-red dusk, a dead mango tree, the last fruit falls
+const MANGO = [775, 1030];
+function s5(t) {
+  WIND = .3; const lt = t - 11.8;
+  CAM = { x: lerp(-30, 30, seg(lt, 0, 4.4)), y: lerp(-30, 60, seg(lt, 0, 4.4)), z: lerp(1.04, 1.24, eio(seg(lt, 0, 4.4))) };
+  sky([[0, '#1a0a1c'], [.35, '#4a1424'], [.55, '#9a3020'], [.66, '#e06a2c'], [.72, '#f4a24a'], [.76, '#6a2418'], [1, '#100406']]);
+  layer(.04, () => { sunDisc(360, 1290, 150, 1); clouds(t, 520, 900, 10, '#3a0e18', '#f08848', 10, 30, 0, .8); });
+  layer(.14, () => { ridge(1360, 60, .004, 71, '#3a1210'); });
+  fog(1370, 80, [240, 120, 60], .25);
+  layer(.55, () => {
+    const c = '#0b0304', gy = 1600; C.fillStyle = rgb(c); C.fillRect(-900, gy, W + 1800, 900);
+    // dry stalks
+    C.strokeStyle = rgb(c); C.lineWidth = 3; C.beginPath(); for (let i = 0; i < 90; i++) { const x = -400 + hash(i) * 1900, h = 30 + hash(i * 2) * 60, b = (hash(i * 3) - .5) * .8; C.moveTo(x, gy + 4); C.lineTo(x + b * h, gy - h); } C.stroke();
+    const tips = []; branch(800, gy, -.05, 280, 46, 5, 7, c, (x, y) => tips.push([x, y]));
+    // hanging shrivelled fruit
+    for (const [x, y] of tips.filter((_, i) => i % 5 === 2).slice(0, 4)) { C.strokeStyle = rgb(c); C.lineWidth = 2; C.beginPath(); C.moveTo(x, y); C.lineTo(x, y + 20); C.stroke(); C.fillStyle = rgb(c); C.beginPath(); C.ellipse(x, y + 34, 11, 16, 0, 0, 7); C.fill(); }
+    // the one that falls at 16.2
+    const a = t - 12.6; let fx = MANGO[0], fy = MANGO[1], r = 0;
+    if (a > 0) { const tf = Math.sqrt((gy - 14 - MANGO[1]) / 1500); if (a < tf) { fy = MANGO[1] + 1500 * a * a; fx += a * 50; r = a * 6; } else { const b = a - tf; fy = gy - 14 - Math.abs(Math.sin(b * 8)) * 40 * Math.exp(-b * 5); fx += tf * 50 + Math.min(b, .6) * 60; r = 6 * tf + b * 4; } }
+    C.fillStyle = rgb(c); C.save(); C.translate(fx, fy); C.rotate(r); C.beginPath(); C.ellipse(0, 0, 13, 18, 0, 0, 7); C.fill(); C.restore();
+    if (a > 0) { const tf = Math.sqrt((gy - 14 - MANGO[1]) / 1500), b = a - tf; if (b > 0 && b < 1) for (let i = 0; i < 10; i++) { const u = b; C.fillStyle = rgb([230, 120, 70], .35 * (1 - u)); C.beginPath(); C.arc(fx + (hash(i) - .5) * 160 * u, gy - 8 - hash(i * 3) * 60 * u, 8 + 20 * u, 0, 7); C.fill(); } }
+    const m = man(290, gy, 380, lp({ ...POSE.stand, h: lerp(.1, .45, ss(seg(t, 12.8, 13.5))), ub: .22, fb: .8 }, POSE.kneel, eio(seg(t, 13.9, 15.0))), { c, rims: [{ c: [255, 160, 80], dx: -2.6, dy: -1 }] });
+    lamp(...m.hand, 380, .7, t, { pool: .5 });
+  });
+  motes(t, 30, [255, 180, 110], .4, 900, 1700, 3);
+  layer(1, () => { C.fillStyle = rgb('#050102'); C.beginPath(); C.moveTo(-800, 1820); for (let x = -800; x <= W + 800; x += 30) C.lineTo(x, 1800 + fbm(x * .01) * 40); C.lineTo(W + 800, H + 600); C.lineTo(-800, H + 600); C.fill();
+    C.strokeStyle = rgb([200, 70, 40], .35); C.lineWidth = 2; C.beginPath(); for (let i = 0; i < 18; i++) { let x = hash(i) * W, y = 1850 + hash(i * 2) * 60; C.moveTo(x, y); for (let j = 0; j < 4; j++) { x += (hash(i * 9 + j) - .5) * 80; y += 10 + hash(i + j) * 20; C.lineTo(x, y); } } C.stroke(); });
+}
+// 6 · glad tidings: the cloud ceiling opens and light falls on him
+function s6(t) {
+  WIND = .35; const lt = t - 16.2, part = ss(seg(t, 19.5, 21.6)), k1 = eio(seg(t, 16.2, 19.5)), k2 = eio(seg(t, 19.5, 22.3));
+  CAM = t < 19.5 ? { x: 0, y: lerp(0, 80, k1), z: lerp(1.05, 1.3, k1) } : { x: 0, y: lerp(80, -40, k2), z: lerp(1.3, 1.02, k2) };
+  sky([[0, mix('#0a1030', '#2a3a6a', part)], [.3, mix('#1a2450', '#d89a6a', part)], [.5, mix('#28305e', '#ffd896', part)], [.72, mix('#3a3a6a', '#f2b07a', part)], [1, '#0a0a14']]);
+  layer(.03, () => { glow(540, 520, 700, [255, 220, 150], .55 * part, .2); });
+  layer(.05, () => { clouds(t, 80, 760, 22, '#0b1030', mix('#3a4580', '#ffd896', part), 12, 61, -part * 620, 1); clouds(t, 80, 760, 22, '#0b1030', mix('#3a4580', '#ffd896', part), -12, 77, part * 640, 1); });
+  layer(.08, () => rays(540, 520, 1500, .55, 16, [255, 225, 160], .2 * part, t, 3));
+  layer(.15, () => { ridge(1300, 90, .0035, 81, mix('#141a3a', '#5a3a4a', part)); });
+  fog(1320, 130, mix([60, 70, 130], [250, 200, 150], part), .3);
+  layer(.32, () => { const c = mix('#0d1228', '#2a1a24', part); ridge(1420, 110, .005, 91, c); palm(120, ridgeY(120, 1420, 110, .005, 91) + 10, 400, .06, t, c, 4); palm(980, ridgeY(980, 1420, 110, .005, 91) + 10, 460, -.05, t, c, 5); });
+  layer(.62, () => { const c = '#04050a'; ridge(1640, 70, .0028, 99, c); const y = ridgeY(540, 1640, 70, .0028, 99);
+    const m = man(540, y + 4, 380, lp(lp(POSE.stand, POSE.dua, ss(seg(t, 16.3, 17.1))), POSE.look, ss(seg(t, 19.6, 20.4))), { c, rims: [{ c: [255, 170, 90], dx: 2.5, dy: 0 }, { c: mix([90, 100, 180], [255, 230, 170], part), dx: 0, dy: -3 }] });
+    lamp(640, y - 30, 380, 1, t, { held: false, pool: .8 }); glow(540, y - 260, 360, [255, 220, 150], .25 * part); });
+  layer(1, () => grass(1840, 160, 70, '#020306', t, 9));
+  rain(t, Math.round(260 * (1 - part)), .38, [170, 185, 230], .15);
+  motes(t, 24, [255, 225, 160], .45 * part, 500, 1500, 8);
+}
+// 7 · calamity: lightning takes his house; the lamp falls and dies
+const HOUSE = [730, 1600], MANX = 300, MS = 390;
+function s7(t) {
+  WIND = 1; const f = flashAt(t, [24.4, 26.0, 27.6]), sh = t > 27.6 ? Math.exp(-(t - 27.6) * 2.4) : 0;
+  SHAKE = [Math.sin(t * 61) * 26 * sh, Math.cos(t * 53) * 20 * sh];
+  const k = eio(seg(t, 23.05, 27.4)), k2 = eio(seg(t, 27.6, 31.6));
+  CAM = t < 27.6 ? { x: lerp(-20, 20, k), y: lerp(-40, 40, k), z: lerp(1.04, 1.18, k) } : { x: lerp(-60, -80, k2), y: lerp(60, 110, k2), z: lerp(1.25, 1.42, k2) };
+  stormSet(t, f, 0);
+  drawHouseAndMan(t, f, 0);
+  rain(t, 360, .5, [160, 180, 235], .25); flashFill(f);
+  SHAKE = [0, 0];
+}
+function stormSet(t, f, dawn) {
+  const D = (a, b) => mix(a, b, dawn);
+  sky([[0, D('#03051a', '#2a3a7a')], [.3, D('#0c1238', '#6a5a9a')], [.55, D('#1e2458', '#e08a7a')], [.68, D('#3a2e6a', '#ffc890')], [.78, D('#181530', '#5a3a4a')], [1, D('#06050c', '#120a10')]]);
+  layer(.03, () => { glow(540, 1260, 800, [255, 190, 120], .5 * dawn, .2); sunDisc(540, lerp(1500, 1280, dawn), 90, dawn); });
+  layer(.04, () => { clouds(t, 120, 560, 26, D('#070a20', '#3a3a6a'), mix(mix('#2a3470', '#c8d0ff', f), '#ffb88a', dawn), 50, 2, -dawn * 400, 1 - dawn * .6); clouds(t, 480, 900, 22, D('#0b0e2a', '#4a3a6a'), mix(mix('#363a7a', '#c8d0ff', f), '#ffc08a', dawn), 80, 6, dawn * 500, 1 - dawn * .7); });
+  layer(.05, () => { bolt(880, 260, 1250, 23, flashAt(t, [24.4])); bolt(250, 300, 1200, 29, flashAt(t, [26.0])); bolt(760, 200, 1380, 37, flashAt(t, [27.6])); });
+  layer(.15, () => { ridge(1320, 80, .0035, 13, mix(D('#151b44', '#4a3050'), '#7a88d0', f * .4)); });
+  fog(1340, 130, mix([60, 70, 130], [250, 180, 140], dawn), .32);
+  layer(.32, () => { const c = mix(D('#0c1030', '#2a1824'), '#4a58a0', f * .35); ridge(1440, 90, .005, 17, c); palm(1010, ridgeY(1010, 1440, 90, .005, 17) + 10, 440, -.08, t, c, 6); palm(90, ridgeY(90, 1440, 90, .005, 17) + 10, 380, .1, t, c, 7); });
+}
+function drawHouseAndMan(t, f, dawn) {
+  const c = '#03040a', cK = eio(seg(t, 27.6, 28.6));
+  layer(.62, () => {
+    C.fillStyle = rgb(c); C.fillRect(-900, HOUSE[1], W + 1800, 900);
+    stiltHouse(HOUSE[0], HOUSE[1], 520, 610, c, t < 27.6 ? (t > 26 ? .6 + .4 * Math.abs(Math.sin(t * 13)) : 1) : 0, t, cK);
+    // fire-less debris
+    if (t > 27.6) { const a = t - 27.6; C.fillStyle = rgb(c); for (let i = 0; i < 16; i++) { const vx = (hash(i) - .5) * 600, vy = -200 - hash(i * 3) * 500, x = HOUSE[0] + (hash(i * 5) - .5) * 300 + vx * Math.min(a, 1.2), y = Math.min(HOUSE[1] - 4, HOUSE[1] - 260 + vy * Math.min(a, 1.2) + 900 * Math.min(a, 1.2) ** 2); C.save(); C.translate(x, y); C.rotate(a * 8 * (hash(i) - .5)); C.fillRect(-14, -4, 28 + hash(i) * 30, 8); C.restore(); }
+      for (let i = 0; i < 10; i++) { const u = clamp(a / 2.5); puff(HOUSE[0] + (hash(i) - .5) * 560 * (.4 + u), HOUSE[1] - 60 - hash(i * 3) * 240 * u, 90 + 160 * u, mix([70, 70, 95], [150, 120, 120], dawn), .3 * (1 - u)); } }
+    // the man and the lamp
+    let P, lampPos = null, lampK = 1;
+    if (t < 27.6) P = lp(POSE.stand, POSE.look, ss(seg(t, 24.4, 25.0)) * (1 - ss(seg(t, 26.6, 27.3))));
+    else if (t < 28.1) P = lp(POSE.stand, POSE.flinch, ss(seg(t, 27.6, 27.85)));
+    else if (t < 31.65) P = lp(POSE.flinch, POSE.kneel, eio(seg(t, 28.1, 29.2)));
+    else P = relightPose(t);
+    const breath = t > 29 ? Math.sin(t * 2.6) * .03 : 0;
+    P = { ...P, t: P.t + breath * .5 };
+    const m = man(MANX, HOUSE[1], MS, P, { c, rims: [{ c: mix([70, 80, 160], [255, 190, 130], dawn), dx: -2, dy: -2 }, ...(lampOn(t) > 0 ? [{ c: [255, 170, 90], dx: 2.6, dy: 0 }] : [])] });
+    if (t < 27.7) { lamp(...m.hand, MS, t > 26 ? .8 + .2 * Math.sin(t * 20) : 1, t, { pool: 1 }); }
+    else {
+      const grd = [MANX + 150, HOUSE[1] - 14], a = t - 27.7, tf = .32;
+      if (a < tf) { const p = a / tf; lamp(lerp(m.hand[0], grd[0], p), lerp(m.hand[1], grd[1], p * p), MS, 1 - p * .6, t, { held: false }); }
+      else { const ry = Math.min(1, (t - 37.4) / 1.2), lifted = t > 37.4 ? eio(clamp(ry)) : 0;
+        const L = lifted > 0 ? [lerp(grd[0], m.hand[0], lifted), lerp(grd[1], m.hand[1] + 15, lifted)] : grd;
+        lamp(...L, MS, lampOn(t), t, { held: lifted > .95, pool: 1.2 });
+        if (t < RELIGHT) smoke(grd[0], grd[1] - 18, t, 28.0, 6, MS); }
+    }
+  });
+  layer(.85, () => grass(1960, 140, 60, '#010205', t, 11));
+}
+// 8 · "inna lillahi…": he relights the lamp; the storm leaves, dawn returns colour to the world
+const RELIGHT = 33.9;
+const lampOn = t => t < 27.7 ? 1 : t < RELIGHT ? 0 : eo(seg(t, RELIGHT, RELIGHT + .5));
+function relightPose(t) {
+  if (t < 32.4) return lp(POSE.kneel, POSE.reach, eio(seg(t, 31.65, 32.4)));
+  if (t < 34.6) return POSE.reach;
+  if (t < 37.2) return lp(POSE.reach, POSE.kneelUp, eio(seg(t, 34.6, 35.8)));
+  return lp(POSE.kneelUp, { ...POSE.stand, h: -.15 }, eio(seg(t, 37.4, 38.8)));
+}
+function s8(t) {
+  WIND = lerp(1, .3, seg(t, 34, 38)); const dawn = ss(seg(t, 34.2, 41.4)), k = eio(seg(t, 34.4, 41.7));
+  const close = aim(MANX + 90, HOUSE[1] - 170, .62, 1.6);
+  CAM = { x: lerp(close.x, 0, k), y: lerp(close.y, -20, k), z: lerp(1.6, 1.0, k) };
+  stormSet(t, 0, dawn);
+  drawHouseAndMan(t, 0, dawn);
+  // relight spark
+  if (t > RELIGHT - .1 && t < RELIGHT + .5) layer(.62, () => { const a = t - RELIGHT + .1; for (let i = 0; i < 12; i++) disc(MANX + 150 + (hash(i) - .5) * 120 * a * 3, HOUSE[1] - 36 - hash(i + 3) * 160 * a * 2, 3, [255, 210, 120], Math.max(0, 1 - a * 2)); glow(MANX + 150, HOUSE[1] - 36, 500 * eo(clamp(a * 2)), [255, 190, 110], .6 * (1 - clamp(a * 2))); });
+  rain(t, Math.round(340 * (1 - ss(seg(t, 33.6, 36.4)))), .45, [160, 180, 235], .2);
+  motes(t, 30, [255, 215, 150], .5 * dawn, 600, 1800, 12);
+  birds(t - 38, 6, 80, 900, 70, 14, '#1a0e14', 4);
+}
+// 9 · mercy: golden terraces, the du'a, raking sunlight
+function s9(t) {
+  WIND = .3; const lt = t - 22.0, k = eio(seg(lt, 0, 5.6));
+  CAM = { x: 0, y: lerp(110, -50, k), z: lerp(1.16, 1.0, k) };
+  sky([[0, '#26306a'], [.3, '#8a5a8a'], [.5, '#f08a5a'], [.62, '#ffc070'], [.68, '#fff0c8'], [.74, '#d0804a'], [1, '#1a0c08']]);
+  layer(.03, () => { sunDisc(540, 1230, 120, 1); rays(540, 1230, 1700, 6.2, 26, [255, 220, 150], .1, t, 9); });
+  layer(.05, () => { clouds(t, 380, 820, 12, '#8a4a6a', '#ffd0a0', 12, 41, 0, .85); birds(lt, 7, -200, 820, 90, 16, '#3a1a20', 2); });
+  layer(.15, () => { ridge(1290, 70, .004, 111, '#7a3a48'); });
+  fog(1300, 90, [255, 200, 140], .35);
+  // terraces: curved steps, each lit with a thin gold water line
+  for (let i = 0; i < 7; i++) layer(.2 + i * .07, () => {
+    const y = 1330 + i * i * 9 + i * 55, cc = mix('#6a2a30', '#1a0808', i / 6), b = 40 + i * 20;
+    C.fillStyle = rgb(cc); C.beginPath(); C.moveTo(-800, y + b); C.quadraticCurveTo(W / 2, y - b, W + 800, y + b); C.lineTo(W + 800, H + 900); C.lineTo(-800, H + 900); C.fill();
+    C.save(); C.globalCompositeOperation = 'lighter'; C.strokeStyle = rgb([255, 200, 120], .55 - i * .05); C.lineWidth = 3 - i * .2; C.beginPath(); C.moveTo(-800, y + b); C.quadraticCurveTo(W / 2, y - b, W + 800, y + b); C.stroke(); C.restore();
+    // rice tufts on the edge
+    C.strokeStyle = rgb(cc); C.lineWidth = 2; C.beginPath(); for (let j = 0; j < 60; j++) { const u = j / 60, x = lerp(-600, W + 600, u), yy = (1 - u) * (1 - u) * (y + b) + 2 * u * (1 - u) * (y - b) + u * u * (y + b), h = 10 + hash(j + i * 50) * 14 * (1 + i * .3); C.moveTo(x, yy); C.lineTo(x + Math.sin(t * 2 + j) * 3, yy - h); } C.stroke();
+  });
+  layer(.62, () => { const y = 1600; const m = man(540, y + 6, 380, lp(POSE.stand, POSE.dua, eio(seg(lt, .3, 1.6))), { c: '#120606', rims: [{ c: [255, 210, 140], dx: 0, dy: -3 }] }); });
+  motes(t, 46, [255, 220, 150], .7 * ss(seg(lt, .3, 1.5)), 700, 1900, 5);
+  const ra = Math.sin(Math.PI * seg(lt, 2.6, 5.6)); glow(540, 1230, 1400, [255, 190, 120], .18 * ra, .15);
+}
+// 10 · guidance: he walks the ridge toward the rising sun
+function s10(t) {
+  WIND = .25; const lt = t - 27.6, wx = lerp(240, 640, seg(lt, 0, 5.8)), k = eio(seg(lt, 0, 5.8));
+  CAM = { x: (wx - 540) * .5, y: lerp(30, -30, k), z: lerp(1.1, .98, k) };
+  sky([[0, '#2a3a86'], [.3, '#7a6aaa'], [.5, '#e08aa0'], [.62, '#ffb27a'], [.68, '#ffe6b0'], [.75, '#c87a5a'], [1, '#160a10']]);
+  layer(.03, () => { sunDisc(780, lerp(1330, 1250, k), 105, 1); rays(780, lerp(1330, 1250, k), 1500, 6.2, 22, [255, 220, 170], .08, t, 4); });
+  layer(.05, () => { clouds(t, 420, 900, 12, '#8a5a8a', '#ffd0b0', 10, 51, 0, .8); birds(lt, 9, 1300, 760, -80, 15, '#2a1a2a', 7); });
+  layer(.15, () => { ridge(1320, 60, .004, 121, '#6a4060'); for (const hx of [120, 260, 940]) stiltHouse(hx, ridgeY(hx, 1320, 60, .004, 121) + 6, 70, 80, '#6a4060', .6, t); });
+  fog(1340, 100, [255, 200, 170], .38);
+  layer(.32, () => { const c = '#3a1e30'; ridge(1430, 70, .005, 131, c); palm(60, ridgeY(60, 1430, 70, .005, 131) + 8, 420, .05, t, c, 8); palm(1040, ridgeY(1040, 1430, 70, .005, 131) + 8, 470, -.06, t, c, 9); });
+  layer(.62, () => { const c = '#0c0508', y0 = 1600; C.fillStyle = rgb(c); C.beginPath(); C.moveTo(-900, y0); for (let x = -900; x <= W + 900; x += 20) C.lineTo(x, y0 - Math.sin(x * .002) * 20); C.lineTo(W + 900, H + 900); C.lineTo(-900, H + 900); C.fill();
+    const y = y0 - Math.sin(wx * .002) * 20, m = man(wx, y + 4, 360, walkPose(lt * 5.6), { c, rims: [{ c: [255, 205, 150], dx: 2.6, dy: -1 }] }); lamp(...m.hand, 360, 1, t, { pool: .5 }); });
+  layer(1, () => grass(1850, 180, 70, '#070205', t, 13));
+  motes(t, 24, [255, 225, 170], .45, 900, 1800, 9);
+}
+
+// ---------------------------------------------------------------- edit + text + post
+const EDIT = [[0, s1], [5.7, s2, .6], [9.5, s3, .5], [11.8, s5, .5], [16.2, s6, .6], [22.0, s9, .9], [27.6, s10, .9]];
+const SEGS = [
+  { a: 0, b: 3.4, ar: 'يَا رَبِّ نَجِّنِي مِنْ نَفْسِي', tr: [[0, 3.4, 'Ya Rabb, selamatkanlah aku dari diriku sendiri,']] },
+  { a: 3.4, b: 5.7, ar: 'وَمِنْ ثِقَلِ أَفْكَارِي', tr: [[3.5, 5.7, 'dan dari beratnya pikiran-pikiranku,']] },
+  { a: 5.7, b: 9.5, ar: 'وَمِنْ قَلَقٍ لَا يَهْدَأُ فِي صَدْرِي', tr: [[5.8, 9.5, 'dan dari kegelisahan yang tak kunjung reda di dadaku.']] },
+  { a: 9.5, b: 11.8, ar: 'اِهْدِنِي حِينَ أَتِيهُ', tr: [[9.6, 11.8, 'Tuntunlah aku ketika aku kehilangan arah,']] },
+  { a: 11.8, b: 16.2, ar: 'وَخَفِّفْ عَنْ صَدْرِي حِمْلًا لَا أَسْتَطِيعُ حَمْلَهُ', tr: [[11.9, 16.2, 'dan ringankanlah dari dadaku beban yang tak sanggup kupikul.']] },
+  { a: 16.2, b: 19.5, ar: 'اللَّهُمَّ إِنِّي لَا أُحْسِنُ التَّدْبِيرَ', tr: [[16.3, 19.5, 'Ya Allah, sungguh aku tak pandai mengatur urusanku,']] },
+  { a: 19.5, b: 22.0, ar: 'فَدَبِّرْ لِي أَمْرِي بِرَحْمَتِكَ', tr: [[19.6, 22.0, 'maka aturlah urusanku dengan rahmat-Mu,']] },
+  { a: 22.0, b: 25.0, ar: 'وَاخْتَرْ لِي مَا فِيهِ خَيْرٌ لِي', tr: [[22.1, 25.0, 'dan pilihkanlah untukku apa yang terbaik bagiku,']] },
+  { a: 25.0, b: 27.6, ar: 'وَطَمْئِنِّي بِمَا تَرَاهُ لِي', tr: [[25.1, 27.6, 'dan tenangkanlah hatiku dengan apa yang Engkau tetapkan untukku,']] },
+  { a: 27.6, b: 29.3, ar: 'لَا بِمَا أَرَاهُ أَنَا', tr: [[27.7, 29.3, 'bukan dengan apa yang menurutku baik.']] },
+  { a: 29.3, b: 33.0, ar: 'آمِينَ اللَّهُمَّ آمِينَ', tr: [[29.4, 33.0, 'Aamiin, ya Allah, kabulkanlah.']] },
+];
+// no hook text (user decision 2026-12-19)
+const HOOK = { a: 0, b: 0, big: '', small: '' };
+const win = (t, a, b, fi = .45, fo = .35) => ss(seg(t, a, a + fi)) * (1 - ss(seg(t, b - fo, b)));
+function wrap(text, font, maxW, rtl) { C.font = font; C.direction = rtl ? 'rtl' : 'ltr'; const words = text.split(' '), lines = []; let cur = ''; for (const w of words) { const n = cur ? cur + ' ' + w : w; if (C.measureText(n).width > maxW && cur) { lines.push(cur); cur = w; } else cur = n; } if (cur) lines.push(cur); return lines; }
+function textLayer(t) {
+  C = OUT;
+  const g = C.createLinearGradient(0, 0, 0, 900); g.addColorStop(0, 'rgba(6,6,14,.72)'); g.addColorStop(.5, 'rgba(6,6,14,.42)'); g.addColorStop(1, 'rgba(6,6,14,0)'); C.fillStyle = g; C.fillRect(0, 0, W, 900);
+  const ha = 1 - ss(seg(t, 33.0, 33.35));
+  C.save(); C.globalAlpha = ha; C.fillStyle = '#f0c982'; C.font = '700 26px Amiri'; C.letterSpacing = '9px'; C.textAlign = 'center'; C.direction = 'ltr'; C.shadowColor = 'rgba(0,0,0,.6)'; C.shadowBlur = 8; C.fillText('DOA SAAT PIKIRAN PENUH', W / 2 + 4, 140);
+  C.letterSpacing = '0px'; C.fillRect(W / 2 - 300, 131, 46, 1.5); C.fillRect(W / 2 + 254, 131, 46, 1.5); C.restore();
+  const s = SEGS.find(q => t >= q.a && t < q.b); if (!s) return;
+  const a = s.a === 0 ? 1 - ss(seg(t, s.b - .35, s.b)) : win(t, s.a, s.b), rise = (1 - eo(seg(t, s.a, s.a + .7))) * 22;
+  const AF = '76px "Amiri Quran"', al = wrap(s.ar, AF, 940, true);
+  if (al.length === 2 && al[1].split(' ').length < 3) { const w0 = al[0].split(' '); al[1] = w0.splice(-2).join(' ') + ' ' + al[1]; al[0] = w0.join(' '); }
+  C.save(); C.globalAlpha = a; C.font = AF; C.direction = 'rtl'; C.textAlign = 'center'; C.fillStyle = '#fff8ea'; C.shadowColor = 'rgba(0,0,0,.7)'; C.shadowBlur = 18; C.shadowOffsetY = 3;
+  al.forEach((l, i) => C.fillText(l, W / 2, 280 + i * 124 + rise)); C.restore();
+  const yEnd = 280 + (al.length - 1) * 124;
+  if (t < HOOK.b) { const h = 1 - ss(seg(t, HOOK.b - .35, HOOK.b)), BF = '700 66px Amiri', bl = wrap(HOOK.big, BF, 920, false);
+    C.save(); C.globalAlpha = h; C.textAlign = 'center'; C.direction = 'ltr'; C.shadowColor = 'rgba(0,0,0,.9)'; C.shadowBlur = 18; C.shadowOffsetY = 3;
+    C.font = BF; C.fillStyle = '#fff8ea'; bl.forEach((l, i) => C.fillText(l, W / 2, yEnd + 170 + i * 82));
+    C.font = 'italic 44px Amiri'; C.fillStyle = '#f0c982'; C.fillText(HOOK.small, W / 2, yEnd + 170 + bl.length * 82 + 6); C.restore(); }
+  const q = s.tr.find(([ta, tb]) => t >= ta && t < tb); if (!q) return;
+  const b = q[0] === 0 ? 1 - ss(seg(t, q[1] - .35, q[1])) : win(t, q[0], q[1]) * ss(seg(t, q[0] + .1, q[0] + .55)), r2 = q[0] === 0 ? 0 : (1 - eo(seg(t, q[0] + .1, q[0] + .8))) * 16;
+  C.save(); C.globalAlpha = b * .8; C.fillStyle = '#f0c982'; C.fillRect(W / 2 - 104, yEnd + 78, 70, 1.5); C.fillRect(W / 2 + 34, yEnd + 78, 70, 1.5); C.translate(W / 2, yEnd + 79); C.rotate(Math.PI / 4); C.fillRect(-4, -4, 8, 8); C.restore();
+  const TF = 'italic 46px Amiri', tl = wrap(q[2], TF, 900, false);
+  C.save(); C.globalAlpha = b; C.font = TF; C.direction = 'ltr'; C.textAlign = 'center'; C.fillStyle = '#f6e8c8'; C.shadowColor = 'rgba(0,0,0,.85)'; C.shadowBlur = 14; C.shadowOffsetY = 2;
+  tl.forEach((l, i) => C.fillText(l, W / 2, yEnd + 150 + i * 60 + r2)); C.restore();
+}
+// thumbnail: the first 2 frames (t < 2/30 s) are a cover image the platform can pick
+const THUMB = { d: 2 / 30, scene: s6, at: 21.2, big: 'Kepala penuh,|hati gelisah?', small: 'Serahkan pada Allah lewat doa ini', head: 'DOA SAAT PIKIRAN PENUH' };
+function thumbText() {
+  C = OUT;
+  const g = C.createLinearGradient(0, 0, 0, 1100); g.addColorStop(0, 'rgba(6,6,14,.8)'); g.addColorStop(.6, 'rgba(6,6,14,.45)'); g.addColorStop(1, 'rgba(6,6,14,0)'); C.fillStyle = g; C.fillRect(0, 0, W, 1100);
+  C.save(); C.textAlign = 'center'; C.direction = 'ltr'; C.shadowColor = 'rgba(0,0,0,.85)'; C.shadowBlur = 20; C.shadowOffsetY = 4;
+  C.fillStyle = '#f0c982'; C.font = '700 34px Amiri'; C.letterSpacing = '10px'; C.fillText(THUMB.head, W / 2 + 5, 250); C.letterSpacing = '0px';
+  const BF = '700 112px Amiri', bl = THUMB.big.split('|'); C.font = BF; C.fillStyle = '#fff8ea'; bl.forEach((l, i) => C.fillText(l, W / 2, 420 + i * 128));
+  C.font = 'italic 52px Amiri'; C.fillStyle = '#f6d9a0'; C.fillText(THUMB.small, W / 2, 420 + bl.length * 128 + 30); C.restore();
+}
+function vignette() { const g = C.createRadialGradient(W / 2, H * .55, H * .3, W / 2, H * .55, H * .78); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,.55)'); C.fillStyle = g; C.fillRect(0, 0, W, H); }
+function shotInto(buf, fn, t) { C = buf.getContext('2d'); C.setTransform(1, 0, 0, 1, 0, 0); C.globalAlpha = 1; C.globalCompositeOperation = 'source-over'; CAM = { x: 0, y: 0, z: 1 }; SHAKE = [0, 0]; fn(t); }
+function renderAt(t) {
+  if (t < THUMB.d) { shotInto(BA, THUMB.scene, THUMB.at); OUT.globalAlpha = 1; OUT.globalCompositeOperation = 'source-over'; OUT.drawImage(BA, 0, 0); C = OUT; vignette(); thumbText();
+    C = OUT; C.save(); C.globalAlpha = .6; C.fillStyle = '#f0c982'; C.font = '700 30px Amiri'; C.letterSpacing = '3px'; C.textAlign = 'center'; C.direction = 'ltr'; C.shadowColor = 'rgba(0,0,0,.7)'; C.shadowBlur = 8; C.fillText(WATERMARK, W / 2, 1830); C.restore(); return; }
+  let i = 0; while (i < EDIT.length - 1 && t >= EDIT[i + 1][0]) i++;
+  const [t0, fn, d] = EDIT[i];
+  shotInto(BA, fn, t);
+  OUT.globalAlpha = 1; OUT.globalCompositeOperation = 'source-over';
+  if (d && i > 0 && t < t0 + d) { shotInto(BB, EDIT[i - 1][1], t); OUT.drawImage(BB, 0, 0); OUT.globalAlpha = ss((t - t0) / d); OUT.drawImage(BA, 0, 0); OUT.globalAlpha = 1; }
+  else OUT.drawImage(BA, 0, 0);
+  C = OUT; vignette();
+  // open and close
+  const fade = 1 - ss(seg(t, 32.85, 33.4));
+  if (fade < 1) { C.fillStyle = `rgba(0,0,0,${1 - fade})`; C.fillRect(0, 0, W, H); }
+  textLayer(t);
+  // watermark
+  C = OUT; C.save(); C.globalAlpha = .6 * fade; C.fillStyle = '#f0c982'; C.font = '700 30px Amiri'; C.letterSpacing = '3px'; C.textAlign = 'center'; C.direction = 'ltr'; C.shadowColor = 'rgba(0,0,0,.7)'; C.shadowBlur = 8; C.fillText(WATERMARK, W / 2, 1830); C.restore();
+}
+window.renderAt = renderAt; window.DUR = DUR;
+(async () => {
+  try { WATERMARK = (await (await fetch('../../config.json')).json()).watermark || ''; } catch {}
+  for (const f of ['76px "Amiri Quran"', 'italic 46px Amiri', '700 26px Amiri']) await document.fonts.load(f, f.includes('Quran') ? 'يَا رَبِّ' : 'Ya Rabb');
+  renderAt(0); window.__ready = true;
+  if (!location.search.includes('render')) { const s0 = performance.now(); const loop = () => { renderAt(((performance.now() - s0) / 1000) % DUR); requestAnimationFrame(loop); }; loop(); }
+})();
+</script></body></html>
